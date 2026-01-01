@@ -4,9 +4,12 @@
 # Distributed under the terms of the Modified BSD License.
 
 
+import asyncio
 from logging import error
 import os
 import sys
+import threading
+import time
 
 from IPython.core.error import TryNext, UsageError
 from IPython.core.magic import Magics, magics_class, line_magic
@@ -212,3 +215,192 @@ class TerminalMagics(Magics):
             """Clear screen.
             """
             os.system("cls")
+
+    @line_magic
+    def cc(self, parameter_s=""):
+        """Generate code with a Claude agent and insert it for editing."""
+        instruction = parameter_s.strip()
+        if not instruction:
+            raise UsageError("Usage: %cc <instruction>")
+
+        prompt = self._cc_build_prompt(instruction)
+        try:
+            result = self._cc_run_with_progress(prompt)
+            code = self._cc_normalize_code(self._cc_extract_text(result))
+            if not code:
+                raise RuntimeError("empty response from agent")
+        except Exception as exc:
+            error_comment = f"# %cc error: {self._cc_compact_error(str(exc))}"
+            self.shell.set_next_input(error_comment, replace=True)
+            return
+
+        self.shell.set_next_input(code, replace=True)
+
+    def _cc_build_prompt(self, instruction):
+        context_lines = self._cc_collect_context()
+        context = "\n".join(context_lines)
+        user_input = instruction
+        if context:
+            user_input = f"{instruction}\n\nContext:\n{context}"
+        return f"reply with only a python one-liner to:\n{user_input}"
+
+    def _cc_collect_context(self, limit=10):
+        lines = [f"CWD: {os.getcwd()}"]
+        entries = self.shell.history_manager.get_tail(
+            n=limit,
+            raw=True,
+            output=False,
+            include_latest=False,
+        )
+        for _session, _line, entry in entries:
+            if not entry:
+                continue
+            cleaned = entry.strip()
+            if not cleaned or cleaned.startswith("%cc"):
+                continue
+            cleaned = cleaned.replace("\n", "\n... ")
+            lines.append(f">>> {cleaned}")
+        return lines
+
+    def _cc_run_with_progress(self, prompt):
+        result_holder = {}
+        error_holder = {}
+
+        def _target():
+            try:
+                result_holder["value"] = self._cc_invoke_agent(prompt)
+            except Exception as exc:
+                error_holder["error"] = exc
+
+        thread = threading.Thread(target=_target, daemon=True)
+        thread.start()
+        self._cc_print_progress(thread)
+        if "error" in error_holder:
+            raise error_holder["error"]
+        return result_holder.get("value")
+
+    def _cc_print_progress(self, thread):
+        dots = 0
+        prefix = "# cc: "
+        while thread.is_alive():
+            dots = (dots % 3) + 1
+            sys.stdout.write("\r" + prefix + ("." * dots))
+            sys.stdout.flush()
+            time.sleep(1)
+        if dots:
+            clear_len = len(prefix) + 3
+            sys.stdout.write("\r" + (" " * clear_len) + "\r")
+            sys.stdout.flush()
+
+    def _cc_invoke_agent(self, prompt):
+        try:
+            from claude_agent_sdk import ClaudeAgentOptions, query
+        except Exception as exc:
+            raise RuntimeError("claude-agent-sdk is not available") from exc
+
+        stderr_lines = []
+
+        def _stderr_cb(text):
+            stderr_lines.append(text)
+
+        async def _runner():
+            options = ClaudeAgentOptions(
+                cwd=os.getcwd(),
+                model="sonnet",
+                stderr=_stderr_cb,
+            )
+            text_parts = []
+            async for message in query(prompt=prompt, options=options):
+                if not self._cc_is_assistant_message(message):
+                    continue
+                text = self._cc_extract_text(message)
+                if text:
+                    text_parts.append(text)
+            return "".join(text_parts)
+
+        try:
+            return asyncio.run(_runner())
+        except Exception as exc:
+            stderr_text = "".join(stderr_lines).strip()
+            if stderr_text:
+                raise RuntimeError(f"{exc} (stderr: {stderr_text})") from exc
+            raise
+
+    def _cc_extract_text(self, result):
+        if isinstance(result, str):
+            return result
+        if isinstance(result, dict):
+            for key in ("code", "text", "content", "output"):
+                if key in result:
+                    return self._cc_flatten_content(result[key])
+        for attr in ("code", "text", "content", "output"):
+            if hasattr(result, attr):
+                return self._cc_flatten_content(getattr(result, attr))
+        return ""
+
+    def _cc_flatten_content(self, content):
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict):
+                    if "text" in item:
+                        parts.append(item["text"])
+                    elif "content" in item:
+                        parts.append(str(item["content"]))
+                    else:
+                        parts.append(str(item))
+                else:
+                    if hasattr(item, "text"):
+                        parts.append(getattr(item, "text"))
+                    elif hasattr(item, "content"):
+                        parts.append(str(getattr(item, "content")))
+                    else:
+                        parts.append(str(item))
+            return "".join(parts)
+        return str(content)
+
+    def _cc_normalize_code(self, text):
+        code = text.strip()
+        if "```" in code:
+            code = self._cc_extract_fenced(code)
+        elif "`" in code and "\n" not in code:
+            code = self._cc_extract_inline_code(code)
+        return code.rstrip()
+
+    def _cc_extract_fenced(self, text):
+        lines = text.splitlines()
+        in_block = False
+        block = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                if in_block:
+                    break
+                in_block = True
+                continue
+            if in_block:
+                block.append(line)
+        if block:
+            return "\n".join(block).strip("\n")
+        return text.strip()
+
+    def _cc_extract_inline_code(self, text):
+        first = text.find("`")
+        if first == -1:
+            return text
+        second = text.find("`", first + 1)
+        if second == -1:
+            return text
+        return text[first + 1 : second].strip()
+
+    def _cc_compact_error(self, text):
+        return " ".join(text.split())
+
+    def _cc_is_assistant_message(self, message):
+        if isinstance(message, dict):
+            return "content" in message
+        return hasattr(message, "content")
