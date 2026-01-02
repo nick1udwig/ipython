@@ -236,15 +236,21 @@ class TerminalMagics(Magics):
 
         self.shell.set_next_input(code, replace=True)
 
-    def _cc_build_prompt(self, instruction):
+    def _cc_build_prompt(self, user_prompt):
         context_lines = self._cc_collect_context()
         context = "\n".join(context_lines)
-        user_input = instruction
-        if context:
-            user_input = f"{instruction}\n\nContext:\n{context}"
-        return f"reply with only a python one-liner to:\n{user_input}"
 
-    def _cc_collect_context(self, limit=10):
+        instructions = "You are producing python code for a REPL. Reply to the User Prompt below with only python code (multi-line allowed)."
+        if context:
+            instructions = instructions + "Always use the provided context to maximally simplify your response"
+
+        prompt = f"## Instructions\n{instructions}\n\n## User Prompt\n{user_prompt}"
+        if context:
+            prompt = f"## Context\n{context}\n\n" + prompt
+
+        return prompt
+
+    def _cc_collect_context(self, limit=50):
         lines = [f"CWD: {os.getcwd()}"]
         entries = self.shell.history_manager.get_tail(
             n=limit,
